@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 import dns.resolver
-# Fix for Termux DNS (no /etc/resolv.conf)
 res = dns.resolver.Resolver(configure=False)
 res.nameservers = ['8.8.8.8', '1.1.1.1']
 dns.resolver.default_resolver = res
 
 """
 DeepBomberBot — Credit System + 24h Free Bomb
-Merged from Old Bomber (primary) + aalu.py (secondary)
 Developer: @DarkGalaxxyy
 """
 
@@ -29,6 +27,7 @@ BOT_USERNAME = "DeepBomberBot"
 ADMIN_ID = 6131370190
 DEVELOPER = "@DarkGalaxxyy"
 DISCLAIMER = "\n\n⚠️ <b>Use only for fun purpose.</b>"
+BOMB_TIMEOUT_SECONDS = 120  # 2 minutes (customizable)
 
 MONGO_URI = "mongodb+srv://saitamauchiha01025_db_user:x9fATdrhlDCwozjm@cluster0.mmv9wsx.mongodb.net/?appName=Cluster0"
 
@@ -36,7 +35,6 @@ UPI_ID = "DarkGalaxxyy@naviaxis"
 UPI_QR_LINK = "https://t.me/jaiwkwkwkkwkwkjwkq/2"
 PAYOUT_CHANNEL = -1003579822719
 
-START_CREDITS = 2
 DEDUCTION_CREDITS = 2
 
 PRESET_PAYMENTS = {
@@ -64,7 +62,7 @@ orders = db["orders"]
 # =================== GLOBALS ===================
 running_process = None
 process_lock = threading.Lock()
-
+user_bombing = {}  # user_id -> (phone, start_time, thread, timer)
 # =================== DB FUNCTIONS ===================
 async def get_user(user_id):
     return await users.find_one({"user_id": user_id})
@@ -72,7 +70,7 @@ async def get_user(user_id):
 async def create_user(user_id, username=None, name=None, force_joined=False):
     user = {
         "user_id": user_id,
-        "credits": START_CREDITS if force_joined else 0,
+        "credits": 0,   # No free credits on start
         "joined": datetime.now(IST).strftime("%Y-%m-%d"),
         "username": username,
         "name": name,
@@ -133,13 +131,13 @@ async def force_join_check(bot, user_id):
     return await check_membership(bot, user_id)
 
 # =================== BOMBER THREAD ===================
-def run_bomber_thread(phone: str, update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global running_process
+def run_bomber_thread(phone: str, update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int):
+    global running_process, user_bombing
     try:
-        # Ensure only one bomb runs at a time
         with process_lock:
             if running_process is not None and running_process.poll() is None:
-                context.bot.send_message(chat_id=update.effective_chat.id, text="⚠️ Another bombing is already running. Wait or /stop it.")
+                context.bot.send_message(chat_id=update.effective_chat.id, text="⚠️ Another bombing is already running globally. Wait or /stop it.")
+                user_bombing.pop(user_id, None)
                 return
             proc = subprocess.Popen(
                 [BINARY_PATH],
@@ -149,6 +147,25 @@ def run_bomber_thread(phone: str, update: Update, context: ContextTypes.DEFAULT_
                 text=True,
             )
             running_process = proc
+            start_time = time.time()
+            user_bombing[user_id] = {"phone": phone, "start": start_time, "thread": threading.current_thread()}
+
+        # Start auto‑timeout timer
+        def timeout_callback():
+            # This runs in the timer thread
+            with process_lock:
+                if user_id in user_bombing and running_process is not None and running_process.poll() is None:
+                    running_process.terminate()
+                    time.sleep(1)
+                    if running_process.poll() is None:
+                        running_process.kill()
+                    running_process = None
+                    context.bot.send_message(chat_id=update.effective_chat.id, text="⏰ Bombing timed out (2 minutes). Automatically stopped.")
+                    user_bombing.pop(user_id, None)
+        timer = threading.Timer(BOMB_TIMEOUT_SECONDS, timeout_callback)
+        timer.daemon = True
+        user_bombing[user_id]["timer"] = timer
+        timer.start()
 
         proc.stdin.write(phone + "\n")
         proc.stdin.write("y\n")
@@ -156,13 +173,17 @@ def run_bomber_thread(phone: str, update: Update, context: ContextTypes.DEFAULT_
         proc.stdin.close()
         proc.wait()
 
+        # Process finished normally – cancel timer and clean up
+        timer.cancel()
         with process_lock:
             running_process = None
+            user_bombing.pop(user_id, None)
         context.bot.send_message(chat_id=update.effective_chat.id, text="✅ Bombing finished." + DISCLAIMER)
     except Exception as e:
         context.bot.send_message(chat_id=update.effective_chat.id, text=f"❌ Error: {str(e)[:200]}")
         with process_lock:
             running_process = None
+            user_bombing.pop(user_id, None)
 
 # =================== START ===================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -188,11 +209,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = await get_user(user_id)
     if user is None:
         user = await create_user(user_id, username, name, force_joined=joined)
+        # New user – welcome message
         await update.message.reply_text(
             f"🎊 <b>Welcome {name}!</b>\n\n"
-            f"💳 You received <b>{START_CREDITS} free credits</b> to get started.\n"
             f"💣 Each bomb costs <b>{DEDUCTION_CREDITS} credits</b>.\n"
-            f"🎁 You get <b>1 free bomb every 24 hours</b>.\n\n"
+            f"🎁 You get <b>1 free bomb every 24 hours</b>.\n"
+            f"💳 You can buy credits via the button below.\n\n"
             f"👑 <b>Developer:</b> {DEVELOPER}",
             parse_mode="HTML",
             reply_markup=get_main_keyboard()
@@ -202,11 +224,23 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("🚫 You are banned. Contact @DarkGalaxxyy.")
             return
         if not user.get("force_joined") and joined:
-            await users.update_one({"user_id": user_id}, {"$set": {"force_joined": True}, "$inc": {"credits": START_CREDITS}})
-            await update.message.reply_text(f"✅ Channel joined! You received {START_CREDITS} free credits.", reply_markup=get_main_keyboard())
-        else:
-            is_admin_user = await is_admin(user_id)
-            await update.message.reply_text(f"👋 Welcome back {name}!", reply_markup=get_main_keyboard(is_admin_user))
+            await users.update_one({"user_id": user_id}, {"$set": {"force_joined": True}})
+        # Welcome back – styled like DeepTrace but with bomber commands
+        welcome_back = (
+            f"👋 Welcome back, {name}!\n\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"💣 <b>DeepBomberBot</b> — Spam calls/SMS\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"📌 <b>Available Commands</b>\n\n"
+            f"<code>/bomb &lt;number&gt;</code> — Start bombing\n"
+            f"<code>/stop</code> — Stop running bomb\n"
+            f"<code>/account</code> — Your info\n"
+            f"<code>/credits</code> — Balance\n"
+            f"<code>/buy</code> — Buy credits\n"
+            f"<code>/help</code> — Help\n\n"
+            f"💡 Use the buttons below to navigate."
+        )
+        await update.message.reply_text(welcome_back, parse_mode="HTML", reply_markup=get_main_keyboard())
 
 # =================== BOMB ===================
 async def bomb(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -239,6 +273,15 @@ async def bomb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🚫 You are banned.")
         return
 
+    # Per-user concurrency check
+    if user_id in user_bombing:
+        await update.message.reply_text(
+            "❌ <b>You can only bomb one number at a time.</b>\n"
+            "Please wait for the current bombing to finish or use /stop." + DISCLAIMER,
+            parse_mode="HTML"
+        )
+        return
+
     # Free bomb check (24h rolling)
     now = datetime.now(IST)
     last_free = user.get("last_free_time")
@@ -262,7 +305,7 @@ async def bomb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ <b>Bombing started (FREE) on</b> <code>{phone}</code>" + DISCLAIMER,
             parse_mode="HTML"
         )
-        threading.Thread(target=run_bomber_thread, args=(phone, update, context), daemon=True).start()
+        threading.Thread(target=run_bomber_thread, args=(phone, update, context, user_id), daemon=True).start()
         return
 
     if user["credits"] < DEDUCTION_CREDITS:
@@ -282,21 +325,28 @@ async def bomb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"💰 <b>Remaining credits:</b> <code>{new_bal}</code>" + DISCLAIMER,
         parse_mode="HTML"
     )
-    threading.Thread(target=run_bomber_thread, args=(phone, update, context), daemon=True).start()
+    threading.Thread(target=run_bomber_thread, args=(phone, update, context, user_id), daemon=True).start()
 
 # =================== STOP ===================
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global running_process
+    user_id = update.effective_user.id
     with process_lock:
-        if running_process is None:
+        if user_id not in user_bombing:
             await update.message.reply_text("ℹ️ <b>No bombing process is currently running.</b>", parse_mode="HTML")
             return
-        await update.message.reply_text("🛑 <b>Stopping the bombing process...</b>", parse_mode="HTML")
-        running_process.terminate()
-        time.sleep(1)
-        if running_process.poll() is None:
-            running_process.kill()
+        info = user_bombing[user_id]
+        # Cancel the auto-timeout timer
+        timer = info.get("timer")
+        if timer:
+            timer.cancel()
+        # Terminate the process
+        if running_process is not None and running_process.poll() is None:
+            running_process.terminate()
+            time.sleep(1)
+            if running_process.poll() is None:
+                running_process.kill()
         running_process = None
+        user_bombing.pop(user_id, None)
         await update.message.reply_text("✅ <b>Bombing stopped.</b>" + DISCLAIMER, parse_mode="HTML")
 
 # =================== ACCOUNT ===================
@@ -355,7 +405,6 @@ async def credits_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def buy_credits_menu(update, context):
-    # update can be a message or a callback query; handle both
     if hasattr(update, 'message') and update.message:
         await update.message.reply_text(
             "💳 <b>Buy Credits</b>\n"
@@ -378,7 +427,6 @@ async def buy_credits_menu(update, context):
             ])
         )
     else:
-        # Called from callback query
         query = update
         await query.message.reply_text(
             "💳 <b>Buy Credits</b>\n"
@@ -448,21 +496,16 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 # =================== BUTTON HANDLERS ===================
-# List of main menu button texts
 MAIN_BUTTONS = ["💣 Bomb", "👤 Account", "💰 Credits", "💳 Buy Credits", "❓ Help", "⚙️ Admin Panel"]
 
 async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     user_id = update.effective_user.id
 
-    # If any main menu button is pressed while in custom payment flow, clear the flow and process the button
     if text in MAIN_BUTTONS and context.user_data.get("custom_payment"):
         context.user_data.pop("custom_payment", None)
-        # Let the normal flow handle it
 
-    # Check if user is in custom payment flow
     if context.user_data.get("custom_payment"):
-        # Forward to custom payment handler
         await handle_custom_payment(update, context)
         return
 
@@ -513,6 +556,7 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/unban <uid>\n"
             "/broadcast <msg>\n"
             "/stats\n"
+            "/orderid <order_id>\n"
             "━━━━━━━━━━━━━━━━━━━━"
         )
     else:
@@ -525,7 +569,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
     await query.answer()
 
-    # Cancel bomb button
     if data == "cancel_bomb":
         context.user_data.pop("waiting_bomb", None)
         try:
@@ -539,7 +582,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "cancel_payment":
-        # Delete the QR message and send cancellation message
         try:
             await query.message.delete()
             await context.bot.send_message(
@@ -549,7 +591,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception as e:
             logging.error(f"Failed to delete payment message: {e}")
-        # Clear custom payment flag if set
         context.user_data.pop("custom_payment", None)
         return
 
@@ -581,12 +622,28 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Already submitted!", show_alert=True)
             return
         await orders.update_one({"order_id": order_id}, {"$set": {"submitted": True}})
+        # Delete the QR message
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        # Send a new message confirming submission
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=(
+                f"✅ <b>Payment submitted!</b>\n\n"
+                f"📌 Order ID: <code>{order_id}</code>\n"
+                f"💰 Credits: {order['credits']}\n\n"
+                f"⏳ Credits will be added after verification.\n"
+                f"Contact @DarkGalaxxyy if you have any questions."
+            ),
+            parse_mode="HTML"
+        )
+        # Also send to payout channel (admin)
         name = query.from_user.full_name
         uname = query.from_user.username or "No username"
         amount = order["amount"]
         credits = order["credits"]
-
-        # Send to payout channel and store message ID
         sent_msg = await context.bot.send_message(
             chat_id=PAYOUT_CHANNEL,
             text=(
@@ -612,8 +669,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             {"order_id": order_id},
             {"$set": {"payout_msg_id": sent_msg.message_id, "payout_chat_id": PAYOUT_CHANNEL}}
         )
-
-        await query.message.edit_caption(f"✅ Payment submitted!\nOrder ID: {order_id}\nCredits will be added after verification.", reply_markup=None)
         return
 
     if data.startswith("done_"):
@@ -624,7 +679,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update_credits(uid, credits)
         await orders.update_one({"order_id": order_id}, {"$set": {"status": "done"}})
 
-        # Edit payout channel message
         order = await orders.find_one({"order_id": order_id})
         if order and order.get("payout_msg_id"):
             try:
@@ -656,10 +710,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except:
             pass
-        try:
-            await query.message.edit_text(query.message.text.replace("Pending", "Done ✅"), reply_markup=None)
-        except:
-            pass
         return
 
     if data.startswith("cancel_"):
@@ -670,7 +720,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         credits = order.get("credits", 0) if order else 0
         await orders.update_one({"order_id": order_id}, {"$set": {"status": "cancelled"}})
 
-        # Edit payout channel message
         if order and order.get("payout_msg_id"):
             try:
                 await context.bot.edit_message_text(
@@ -693,7 +742,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 logging.error(f"Failed to edit payout message: {e}")
 
-        # Send cancellation message to user
         try:
             await context.bot.send_message(
                 chat_id=uid,
@@ -707,11 +755,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception as e:
             logging.error(f"Failed to send cancellation message: {e}")
-
-        try:
-            await query.message.edit_text(query.message.text.replace("Pending", "Cancelled ❌"), reply_markup=None)
-        except:
-            pass
         return
 
 # =================== CUSTOM PAYMENT ===================
@@ -724,7 +767,6 @@ async def handle_custom_payment(update: Update, context: ContextTypes.DEFAULT_TY
         return
     amount = int(text)
     if amount < MIN_CUSTOM_AMOUNT:
-        # Send error with a cancel button
         cancel_kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("❌ Cancel", callback_data="cancel_payment")]
         ])
@@ -873,6 +915,29 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Bomb Cost: {DEDUCTION_CREDITS} credits"
     )
 
+async def admin_orderid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /orderid <order_id>")
+        return
+    oid = context.args[0]
+    order = await orders.find_one({"order_id": oid})
+    if not order:
+        await update.message.reply_text("❌ Order not found.")
+        return
+    msg = (
+        f"📦 <b>Order Details</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"🔖 Order ID: <code>{order['order_id']}</code>\n"
+        f"👤 User ID: <code>{order['user_id']}</code>\n"
+        f"💵 Amount: ₹{order['amount']}\n"
+        f"💰 Credits: {order['credits']}\n"
+        f"📊 Status: {order['status']}\n"
+        f"📅 Created: {order['created']}\n"
+    )
+    await update.message.reply_text(msg, parse_mode="HTML")
+
 # =================== MAIN ===================
 def main():
     app = Application.builder().token(BOT_TOKEN).build()
@@ -893,6 +958,7 @@ def main():
     app.add_handler(CommandHandler("unban", admin_unban))
     app.add_handler(CommandHandler("broadcast", admin_broadcast))
     app.add_handler(CommandHandler("stats", admin_stats))
+    app.add_handler(CommandHandler("orderid", admin_orderid))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_buttons))
