@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import dns.resolver
+# Fix for Termux DNS (no /etc/resolv.conf)
 res = dns.resolver.Resolver(configure=False)
 res.nameservers = ['8.8.8.8', '1.1.1.1']
 dns.resolver.default_resolver = res
@@ -9,6 +10,7 @@ DeepBomberBot — Credit System + 24h Free Bomb
 Developer: @DarkGalaxxyy
 """
 
+import asyncio
 import subprocess
 import logging
 import threading
@@ -27,7 +29,6 @@ BOT_USERNAME = "DeepBomberBot"
 ADMIN_ID = 6131370190
 DEVELOPER = "@DarkGalaxxyy"
 DISCLAIMER = "\n\n⚠️ <b>Use only for fun purpose.</b>"
-BOMB_TIMEOUT_SECONDS = 120  # 2 minutes (customizable)
 
 MONGO_URI = "mongodb+srv://saitamauchiha01025_db_user:x9fATdrhlDCwozjm@cluster0.mmv9wsx.mongodb.net/?appName=Cluster0"
 
@@ -35,7 +36,11 @@ UPI_ID = "DarkGalaxxyy@naviaxis"
 UPI_QR_LINK = "https://t.me/jaiwkwkwkkwkwkjwkq/2"
 PAYOUT_CHANNEL = -1003579822719
 
+# No starting credits. Only free thing is 1 bomb per 24 hours.
 DEDUCTION_CREDITS = 2
+
+# Auto-finish time for a running bomb (seconds). 2 minutes default.
+AUTO_FINISH_SECONDS = 120
 
 PRESET_PAYMENTS = {
     "10": 10,
@@ -60,9 +65,10 @@ users = db["users"]
 orders = db["orders"]
 
 # =================== GLOBALS ===================
-running_process = None
-process_lock = threading.Lock()
-user_bombing = {}  # user_id -> (phone, start_time, thread, timer)
+running_bombs = {}
+bombs_lock = threading.Lock()
+MAIN_LOOP = None
+
 # =================== DB FUNCTIONS ===================
 async def get_user(user_id):
     return await users.find_one({"user_id": user_id})
@@ -70,7 +76,7 @@ async def get_user(user_id):
 async def create_user(user_id, username=None, name=None, force_joined=False):
     user = {
         "user_id": user_id,
-        "credits": 0,   # No free credits on start
+        "credits": 0,
         "joined": datetime.now(IST).strftime("%Y-%m-%d"),
         "username": username,
         "name": name,
@@ -122,7 +128,7 @@ async def check_membership(bot, user_id):
     try:
         member = await bot.get_chat_member(f"@{FORCE_CHANNEL_USERNAME}", user_id)
         return member.status not in ["kicked", "left"]
-    except:
+    except Exception:
         return False
 
 async def force_join_check(bot, user_id):
@@ -130,60 +136,142 @@ async def force_join_check(bot, user_id):
         return True
     return await check_membership(bot, user_id)
 
+# =================== WELCOME BACK MESSAGE ===================
+def welcome_back_text(name: str) -> str:
+    return (
+        f"👋 Welcome back, <b>{name}</b>!\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "💣 <b>DeepBomber</b> — Send multiple SMS\n"
+        "to any mobile number instantly.\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "📌 <b>Available Commands</b>\n\n"
+        "/bomb &lt;number&gt; — Start bombing a number\n"
+        "/stop — Stop current bombing\n"
+        "/account — View your account info\n"
+        "/credits — Check your credits balance\n"
+        "/buy — Buy more credits\n"
+        "/help — Show help\n\n"
+        "💡 Use the buttons below to navigate."
+    )
+
 # =================== BOMBER THREAD ===================
-def run_bomber_thread(phone: str, update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int):
-    global running_process, user_bombing
+def _schedule(coro):
+    if MAIN_LOOP is None:
+        return
     try:
-        with process_lock:
-            if running_process is not None and running_process.poll() is None:
-                context.bot.send_message(chat_id=update.effective_chat.id, text="⚠️ Another bombing is already running globally. Wait or /stop it.")
-                user_bombing.pop(user_id, None)
-                return
-            proc = subprocess.Popen(
-                [BINARY_PATH],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            running_process = proc
-            start_time = time.time()
-            user_bombing[user_id] = {"phone": phone, "start": start_time, "thread": threading.current_thread()}
+        asyncio.run_coroutine_threadsafe(coro, MAIN_LOOP)
+    except Exception as e:
+        logging.error(f"Failed to schedule coroutine: {e}")
 
-        # Start auto‑timeout timer
-        def timeout_callback():
-            # This runs in the timer thread
-            with process_lock:
-                if user_id in user_bombing and running_process is not None and running_process.poll() is None:
-                    running_process.terminate()
-                    time.sleep(1)
-                    if running_process.poll() is None:
-                        running_process.kill()
-                    running_process = None
-                    context.bot.send_message(chat_id=update.effective_chat.id, text="⏰ Bombing timed out (2 minutes). Automatically stopped.")
-                    user_bombing.pop(user_id, None)
-        timer = threading.Timer(BOMB_TIMEOUT_SECONDS, timeout_callback)
-        timer.daemon = True
-        user_bombing[user_id]["timer"] = timer
-        timer.start()
+async def _stop_user_bomb(user_id: int, reason: str = "stopped", context: ContextTypes.DEFAULT_TYPE = None, notify_chat_id: int = None):
+    proc = None
+    auto_task = None
+    with bombs_lock:
+        entry = running_bombs.get(user_id)
+        if entry:
+            proc = entry.get("proc")
+            auto_task = entry.get("auto_task")
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                for _ in range(10):
+                    if proc.poll() is not None:
+                        break
+                    await asyncio.sleep(0.1)
+                if proc.poll() is None:
+                    proc.kill()
+        except Exception as e:
+            logging.error(f"Error stopping proc: {e}")
+    if auto_task is not None:
+        try:
+            auto_task.cancel()
+        except Exception:
+            pass
+    with bombs_lock:
+        running_bombs.pop(user_id, None)
+    if context is not None and notify_chat_id is not None:
+        try:
+            if reason == "auto":
+                await context.bot.send_message(
+                    chat_id=notify_chat_id,
+                    text="✅ <b>Bombing finished automatically</b> (time limit reached)." + DISCLAIMER,
+                    parse_mode="HTML"
+                )
+            elif reason == "stopped":
+                await context.bot.send_message(
+                    chat_id=notify_chat_id,
+                    text="✅ <b>Bombing stopped.</b>" + DISCLAIMER,
+                    parse_mode="HTML"
+                )
+        except Exception as e:
+            logging.error(f"Failed to notify user: {e}")
 
-        proc.stdin.write(phone + "\n")
-        proc.stdin.write("y\n")
-        proc.stdin.flush()
-        proc.stdin.close()
+async def _auto_finish(user_id: int, chat_id: int, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        await asyncio.sleep(AUTO_FINISH_SECONDS)
+        with bombs_lock:
+            still_running = user_id in running_bombs
+        if still_running:
+            await _stop_user_bomb(user_id, reason="auto", context=context, notify_chat_id=chat_id)
+    except asyncio.CancelledError:
+        return
+
+def run_bomber_thread(phone: str, user_id: int, chat_id: int, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        proc = subprocess.Popen(
+            [BINARY_PATH],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        with bombs_lock:
+            running_bombs[user_id] = {
+                "proc": proc,
+                "phone": phone,
+                "started": datetime.now(IST),
+                "chat_id": chat_id,
+                "auto_task": None,
+            }
+
+        def _create_auto_task():
+            task = asyncio.ensure_future(_auto_finish(user_id, chat_id, context))
+            with bombs_lock:
+                if user_id in running_bombs:
+                    running_bombs[user_id]["auto_task"] = task
+        if MAIN_LOOP is not None:
+            MAIN_LOOP.call_soon_threadsafe(_create_auto_task)
+
+        try:
+            proc.stdin.write(phone + "\n")
+            proc.stdin.write("y\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+        except Exception as e:
+            logging.error(f"Failed to write to bomber stdin: {e}")
+
         proc.wait()
 
-        # Process finished normally – cancel timer and clean up
-        timer.cancel()
-        with process_lock:
-            running_process = None
-            user_bombing.pop(user_id, None)
-        context.bot.send_message(chat_id=update.effective_chat.id, text="✅ Bombing finished." + DISCLAIMER)
+        with bombs_lock:
+            still_present = user_id in running_bombs
+        if still_present:
+            with bombs_lock:
+                entry = running_bombs.pop(user_id, None)
+            if entry and entry.get("auto_task"):
+                try:
+                    entry["auto_task"].cancel()
+                except Exception:
+                    pass
+            _schedule(context.bot.send_message(
+                chat_id=chat_id,
+                text="✅ <b>Bombing finished.</b>" + DISCLAIMER,
+                parse_mode="HTML"
+            ))
     except Exception as e:
-        context.bot.send_message(chat_id=update.effective_chat.id, text=f"❌ Error: {str(e)[:200]}")
-        with process_lock:
-            running_process = None
-            user_bombing.pop(user_id, None)
+        with bombs_lock:
+            running_bombs.pop(user_id, None)
+        _schedule(context.bot.send_message(chat_id=chat_id, text=f"❌ Error: {str(e)[:200]}"))
 
 # =================== START ===================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -207,17 +295,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user = await get_user(user_id)
+    is_admin_user = await is_admin(user_id)
     if user is None:
         user = await create_user(user_id, username, name, force_joined=joined)
-        # New user – welcome message
         await update.message.reply_text(
-            f"🎊 <b>Welcome {name}!</b>\n\n"
-            f"💣 Each bomb costs <b>{DEDUCTION_CREDITS} credits</b>.\n"
-            f"🎁 You get <b>1 free bomb every 24 hours</b>.\n"
-            f"💳 You can buy credits via the button below.\n\n"
-            f"👑 <b>Developer:</b> {DEVELOPER}",
+            welcome_back_text(name),
             parse_mode="HTML",
-            reply_markup=get_main_keyboard()
+            reply_markup=get_main_keyboard(is_admin_user)
         )
     else:
         if user.get("banned"):
@@ -225,26 +309,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if not user.get("force_joined") and joined:
             await users.update_one({"user_id": user_id}, {"$set": {"force_joined": True}})
-        # Welcome back – styled like DeepTrace but with bomber commands
-        welcome_back = (
-            f"👋 Welcome back, {name}!\n\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"💣 <b>DeepBomberBot</b> — Spam calls/SMS\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"📌 <b>Available Commands</b>\n\n"
-            f"<code>/bomb &lt;number&gt;</code> — Start bombing\n"
-            f"<code>/stop</code> — Stop running bomb\n"
-            f"<code>/account</code> — Your info\n"
-            f"<code>/credits</code> — Balance\n"
-            f"<code>/buy</code> — Buy credits\n"
-            f"<code>/help</code> — Help\n\n"
-            f"💡 Use the buttons below to navigate."
+        await update.message.reply_text(
+            welcome_back_text(name),
+            parse_mode="HTML",
+            reply_markup=get_main_keyboard(is_admin_user)
         )
-        await update.message.reply_text(welcome_back, parse_mode="HTML", reply_markup=get_main_keyboard())
 
 # =================== BOMB ===================
 async def bomb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
     bot = context.bot
 
     joined = await force_join_check(bot, user_id)
@@ -266,6 +340,16 @@ async def bomb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Invalid number. Digits only, without +91.")
         return
 
+    with bombs_lock:
+        already = user_id in running_bombs
+    if already:
+        await update.message.reply_text(
+            "⚠️ <b>A bombing is already running.</b>\n"
+            "Stop it first with /stop before starting a new one.",
+            parse_mode="HTML"
+        )
+        return
+
     user = await get_user(user_id)
     if user is None:
         user = await create_user(user_id)
@@ -273,20 +357,9 @@ async def bomb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🚫 You are banned.")
         return
 
-    # Per-user concurrency check
-    if user_id in user_bombing:
-        await update.message.reply_text(
-            "❌ <b>You can only bomb one number at a time.</b>\n"
-            "Please wait for the current bombing to finish or use /stop." + DISCLAIMER,
-            parse_mode="HTML"
-        )
-        return
-
-    # Free bomb check (24h rolling)
     now = datetime.now(IST)
     last_free = user.get("last_free_time")
     free_available = False
-    unlock_time = None
     if last_free is None:
         free_available = True
     else:
@@ -294,18 +367,17 @@ async def bomb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             last_free_dt = datetime.fromisoformat(last_free)
             if (now - last_free_dt) >= timedelta(hours=24):
                 free_available = True
-            else:
-                unlock_time = last_free_dt + timedelta(hours=24)
-        except:
+        except Exception:
             free_available = True
 
     if free_available:
         await users.update_one({"user_id": user_id}, {"$set": {"last_free_time": now.isoformat()}})
         await update.message.reply_text(
-            f"✅ <b>Bombing started (FREE) on</b> <code>{phone}</code>" + DISCLAIMER,
+            f"✅ <b>Bombing started (FREE) on</b> <code>{phone}</code>\n"
+            f"⏱ Auto-finish in <b>{AUTO_FINISH_SECONDS // 60}</b> minute(s)." + DISCLAIMER,
             parse_mode="HTML"
         )
-        threading.Thread(target=run_bomber_thread, args=(phone, update, context, user_id), daemon=True).start()
+        threading.Thread(target=run_bomber_thread, args=(phone, user_id, chat_id, context), daemon=True).start()
         return
 
     if user["credits"] < DEDUCTION_CREDITS:
@@ -322,57 +394,48 @@ async def bomb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     new_bal = await update_credits(user_id, -DEDUCTION_CREDITS)
     await update.message.reply_text(
         f"✅ <b>Bombing started on</b> <code>{phone}</code>\n"
-        f"💰 <b>Remaining credits:</b> <code>{new_bal}</code>" + DISCLAIMER,
+        f"💰 <b>Remaining credits:</b> <code>{new_bal}</code>\n"
+        f"⏱ Auto-finish in <b>{AUTO_FINISH_SECONDS // 60}</b> minute(s)." + DISCLAIMER,
         parse_mode="HTML"
     )
-    threading.Thread(target=run_bomber_thread, args=(phone, update, context, user_id), daemon=True).start()
+    threading.Thread(target=run_bomber_thread, args=(phone, user_id, chat_id, context), daemon=True).start()
 
 # =================== STOP ===================
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    with process_lock:
-        if user_id not in user_bombing:
-            await update.message.reply_text("ℹ️ <b>No bombing process is currently running.</b>", parse_mode="HTML")
-            return
-        info = user_bombing[user_id]
-        # Cancel the auto-timeout timer
-        timer = info.get("timer")
-        if timer:
-            timer.cancel()
-        # Terminate the process
-        if running_process is not None and running_process.poll() is None:
-            running_process.terminate()
-            time.sleep(1)
-            if running_process.poll() is None:
-                running_process.kill()
-        running_process = None
-        user_bombing.pop(user_id, None)
-        await update.message.reply_text("✅ <b>Bombing stopped.</b>" + DISCLAIMER, parse_mode="HTML")
+    with bombs_lock:
+        entry = running_bombs.get(user_id)
+    if entry is None:
+        await update.message.reply_text(
+            "ℹ️ <b>No bombing process is currently running for you.</b>",
+            parse_mode="HTML"
+        )
+        return
+    await update.message.reply_text("🛑 <b>Stopping the bombing process...</b>", parse_mode="HTML")
+    await _stop_user_bomb(user_id, reason="stopped", context=context, notify_chat_id=update.effective_chat.id)
 
 # =================== ACCOUNT ===================
 async def account(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user = await get_user(user_id) or await create_user(user_id)
     last_free = user.get("last_free_time")
+    unlock_time = None
     if last_free:
         try:
             last_free_dt = datetime.fromisoformat(last_free)
             now = datetime.now(IST)
             if (now - last_free_dt) >= timedelta(hours=24):
                 free_status = "✅ Free bomb available!"
-                unlock_time = None
             else:
                 remaining = last_free_dt + timedelta(hours=24) - now
                 hours = remaining.seconds // 3600
                 minutes = (remaining.seconds % 3600) // 60
                 free_status = f"⏳ Next free in {hours}h {minutes}m"
                 unlock_time = last_free_dt + timedelta(hours=24)
-        except:
+        except Exception:
             free_status = "✅ Free bomb available!"
-            unlock_time = None
     else:
         free_status = "✅ Free bomb available (first use)!"
-        unlock_time = None
 
     unlock_text = f"\n🔓 <b>Unlock at:</b> <code>{unlock_time.strftime('%I:%M %p, %d %b')}</code>" if unlock_time else ""
 
@@ -404,50 +467,33 @@ async def credits_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
     )
 
+BUY_TEXT = (
+    "💳 <b>Buy Credits</b>\n"
+    "━━━━━━━━━━━━━━━━━━━━\n\n"
+    "💵 <b>Select a pack:</b>\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "💰 ₹10 → 10 credits\n"
+    "💰 ₹25 → 30 credits\n"
+    "💰 ₹50 → 65 credits\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "💵 <b>Custom amount</b> (₹50+)\n\n"
+    "🚫 Credits are non-refundable."
+)
+
+BUY_KB = InlineKeyboardMarkup([
+    [InlineKeyboardButton("₹10", callback_data="buy_preset_10"),
+     InlineKeyboardButton("₹25", callback_data="buy_preset_25")],
+    [InlineKeyboardButton("₹50", callback_data="buy_preset_50"),
+     InlineKeyboardButton("💰 Custom", callback_data="buy_custom")],
+    [InlineKeyboardButton("❌ Cancel", callback_data="cancel_payment")],
+])
+
 async def buy_credits_menu(update, context):
-    if hasattr(update, 'message') and update.message:
-        await update.message.reply_text(
-            "💳 <b>Buy Credits</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n\n"
-            "💵 <b>Select a pack:</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "💰 ₹10 → 10 credits\n"
-            "💰 ₹25 → 30 credits\n"
-            "💰 ₹50 → 65 credits\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "💵 <b>Custom amount</b> (₹50+)\n\n"
-            "🚫 Credits are non-refundable.",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("₹10", callback_data="buy_preset_10"),
-                 InlineKeyboardButton("₹25", callback_data="buy_preset_25")],
-                [InlineKeyboardButton("₹50", callback_data="buy_preset_50"),
-                 InlineKeyboardButton("💰 Custom", callback_data="buy_custom")],
-                [InlineKeyboardButton("❌ Cancel", callback_data="cancel_payment")],
-            ])
-        )
+    if hasattr(update, 'message') and update.message and not hasattr(update, 'data'):
+        await update.message.reply_text(BUY_TEXT, parse_mode="HTML", reply_markup=BUY_KB)
     else:
         query = update
-        await query.message.reply_text(
-            "💳 <b>Buy Credits</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n\n"
-            "💵 <b>Select a pack:</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "💰 ₹10 → 10 credits\n"
-            "💰 ₹25 → 30 credits\n"
-            "💰 ₹50 → 65 credits\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "💵 <b>Custom amount</b> (₹50+)\n\n"
-            "🚫 Credits are non-refundable.",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("₹10", callback_data="buy_preset_10"),
-                 InlineKeyboardButton("₹25", callback_data="buy_preset_25")],
-                [InlineKeyboardButton("₹50", callback_data="buy_preset_50"),
-                 InlineKeyboardButton("💰 Custom", callback_data="buy_custom")],
-                [InlineKeyboardButton("❌ Cancel", callback_data="cancel_payment")],
-            ])
-        )
+        await query.message.reply_text(BUY_TEXT, parse_mode="HTML", reply_markup=BUY_KB)
 
 async def process_payment(update, query, amount, credits):
     user_id = query.from_user.id
@@ -455,22 +501,27 @@ async def process_payment(update, query, amount, credits):
     await orders.insert_one({
         "order_id": order_id,
         "user_id": user_id,
+        "name": query.from_user.full_name,
+        "username": query.from_user.username,
         "amount": amount,
         "credits": credits,
         "status": "pending",
         "created": datetime.now(IST).strftime("%Y-%m-%d %H:%M")
     })
-    await query.message.delete()
-    await query.message.reply_photo(
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+    await query.message.chat.send_photo(
         photo=UPI_QR_LINK,
         caption=(
-            f"📱 UPI Payment\n━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"📱 <b>UPI Payment</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
             f"Amount: ₹{amount}\n"
             f"Credits: {credits}\n"
-            f"UPI: {UPI_ID}\n\n"
+            f"UPI: <code>{UPI_ID}</code>\n\n"
             f"Scan QR or pay via UPI.\n"
             f"Then tap '✅ I've Paid'.\n\n"
-            f"Order ID: {order_id}"
+            f"Order ID: <code>{order_id}</code>"
         ),
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
@@ -491,6 +542,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"▪️ <code>/credits</code> – Balance\n"
         f"▪️ <code>/buy</code> – Buy credits\n"
         f"▪️ <code>/help</code> – This message\n\n"
+        f"⏱ Auto-finish: {AUTO_FINISH_SECONDS // 60} minute(s) per bomb.\n"
+        f"🎁 Free bomb: 1 per 24 hours.\n\n"
         f"👑 <b>Developer:</b> {DEVELOPER}",
         parse_mode="HTML"
     )
@@ -552,11 +605,11 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/removecredits <uid> <amount>\n"
             "/setcredits <uid> <amount>\n"
             "/checkbalance <uid>\n"
+            "/orderid <order_id>\n"
             "/ban <uid>\n"
             "/unban <uid>\n"
             "/broadcast <msg>\n"
             "/stats\n"
-            "/orderid <order_id>\n"
             "━━━━━━━━━━━━━━━━━━━━"
         )
     else:
@@ -622,28 +675,31 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Already submitted!", show_alert=True)
             return
         await orders.update_one({"order_id": order_id}, {"$set": {"submitted": True}})
-        # Delete the QR message
-        try:
-            await query.message.delete()
-        except Exception:
-            pass
-        # Send a new message confirming submission
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=(
-                f"✅ <b>Payment submitted!</b>\n\n"
-                f"📌 Order ID: <code>{order_id}</code>\n"
-                f"💰 Credits: {order['credits']}\n\n"
-                f"⏳ Credits will be added after verification.\n"
-                f"Contact @DarkGalaxxyy if you have any questions."
-            ),
-            parse_mode="HTML"
-        )
-        # Also send to payout channel (admin)
         name = query.from_user.full_name
         uname = query.from_user.username or "No username"
         amount = order["amount"]
         credits = order["credits"]
+
+        try:
+            await query.message.delete()
+        except Exception as e:
+            logging.error(f"Failed to delete QR message: {e}")
+
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=(
+                f"✅ <b>Payment submitted!</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n\n"
+                f"🔖 <b>Order ID:</b> <code>{order_id}</code>\n"
+                f"💵 <b>Amount:</b> ₹{amount}\n"
+                f"💰 <b>Credits:</b> {credits}\n"
+                f"📊 <b>Status:</b> Pending verification ⏳\n\n"
+                f"Credits will be added to your account after verification by admin.\n"
+                f"You'll be notified once it's approved."
+            ),
+            parse_mode="HTML"
+        )
+
         sent_msg = await context.bot.send_message(
             chat_id=PAYOUT_CHANNEL,
             text=(
@@ -667,7 +723,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await orders.update_one(
             {"order_id": order_id},
-            {"$set": {"payout_msg_id": sent_msg.message_id, "payout_chat_id": PAYOUT_CHANNEL}}
+            {"$set": {"payout_msg_id": sent_msg.message_id, "payout_chat_id": PAYOUT_CHANNEL, "name": name, "uname": uname}}
         )
         return
 
@@ -708,7 +764,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text=f"🎉 <b>Payment Approved!</b>\n\n💰 {credits} credits added to your account.",
                 parse_mode="HTML"
             )
-        except:
+        except Exception:
             pass
         return
 
@@ -781,6 +837,8 @@ async def handle_custom_payment(update: Update, context: ContextTypes.DEFAULT_TY
     await orders.insert_one({
         "order_id": order_id,
         "user_id": update.effective_user.id,
+        "name": update.effective_user.full_name,
+        "username": update.effective_user.username,
         "amount": amount,
         "credits": credits,
         "status": "pending",
@@ -789,12 +847,12 @@ async def handle_custom_payment(update: Update, context: ContextTypes.DEFAULT_TY
     await update.message.reply_photo(
         photo=UPI_QR_LINK,
         caption=(
-            f"📱 UPI Payment\n━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"📱 <b>UPI Payment</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
             f"Amount: ₹{amount}\n"
             f"Credits: {credits}\n"
-            f"UPI: {UPI_ID}\n\n"
+            f"UPI: <code>{UPI_ID}</code>\n\n"
             f"Tap '✅ I've Paid' after payment.\n\n"
-            f"Order ID: {order_id}"
+            f"Order ID: <code>{order_id}</code>"
         ),
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
@@ -857,6 +915,53 @@ async def admin_checkbalance(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     await update.message.reply_text(f"User {context.args[0]}: {user['credits']} credits")
 
+async def admin_orderid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /orderid <order_id>")
+        return
+    oid = context.args[0].strip()
+    order = await orders.find_one({"order_id": oid})
+    if not order:
+        await update.message.reply_text(f"❌ Order <code>{oid}</code> not found.", parse_mode="HTML")
+        return
+
+    status_map = {
+        "pending": "Pending ⏳",
+        "done": "Done ✅",
+        "cancelled": "Cancelled ❌",
+    }
+    status = status_map.get(order.get("status", "pending"), order.get("status", "unknown"))
+
+    payout_link_line = ""
+    payout_msg_id = order.get("payout_msg_id")
+    payout_chat_id = order.get("payout_chat_id")
+    if payout_msg_id and payout_chat_id:
+        raw_id = str(payout_chat_id)
+        if raw_id.startswith("-100"):
+            short_id = raw_id[4:]
+            payout_link_line = f"\n🔗 <b>Payout Msg:</b> <a href=\"https://t.me/c/{short_id}/{payout_msg_id}\">Open</a>"
+
+    submitted = "Yes ✅" if order.get("submitted") else "No"
+
+    await update.message.reply_text(
+        f"🔎 <b>Order Details</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"🔖 <b>Order ID:</b> <code>{order.get('order_id')}</code>\n"
+        f"🆔 <b>User ID:</b> <code>{order.get('user_id')}</code>\n"
+        f"👤 <b>Username:</b> @{order.get('username') or order.get('uname') or 'N/A'}\n"
+        f"📛 <b>Name:</b> {order.get('name', 'N/A')}\n"
+        f"💵 <b>Amount:</b> ₹{order.get('amount', 0)}\n"
+        f"💰 <b>Credits:</b> {order.get('credits', 0)}\n"
+        f"📊 <b>Status:</b> {status}\n"
+        f"📨 <b>User submitted:</b> {submitted}\n"
+        f"📅 <b>Created:</b> {order.get('created', 'N/A')}"
+        f"{payout_link_line}",
+        parse_mode="HTML",
+        disable_web_page_preview=True
+    )
+
 async def admin_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update.effective_user.id):
         return
@@ -868,7 +973,7 @@ async def admin_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"User {uid} banned.")
     try:
         await context.bot.send_message(chat_id=uid, text="🚫 You have been banned.")
-    except:
+    except Exception:
         pass
 
 async def admin_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -882,7 +987,7 @@ async def admin_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"User {uid} unbanned.")
     try:
         await context.bot.send_message(chat_id=uid, text="✅ You have been unbanned.")
-    except:
+    except Exception:
         pass
 
 async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -897,7 +1002,7 @@ async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(chat_id=u["user_id"], text=msg)
             success += 1
-        except:
+        except Exception:
             failed += 1
     await update.message.reply_text(f"Broadcast done. Success: {success}, Failed: {failed}")
 
@@ -915,32 +1020,14 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Bomb Cost: {DEDUCTION_CREDITS} credits"
     )
 
-async def admin_orderid(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.effective_user.id):
-        return
-    if not context.args:
-        await update.message.reply_text("Usage: /orderid <order_id>")
-        return
-    oid = context.args[0]
-    order = await orders.find_one({"order_id": oid})
-    if not order:
-        await update.message.reply_text("❌ Order not found.")
-        return
-    msg = (
-        f"📦 <b>Order Details</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"🔖 Order ID: <code>{order['order_id']}</code>\n"
-        f"👤 User ID: <code>{order['user_id']}</code>\n"
-        f"💵 Amount: ₹{order['amount']}\n"
-        f"💰 Credits: {order['credits']}\n"
-        f"📊 Status: {order['status']}\n"
-        f"📅 Created: {order['created']}\n"
-    )
-    await update.message.reply_text(msg, parse_mode="HTML")
+# =================== POST INIT ===================
+async def _post_init(app):
+    global MAIN_LOOP
+    MAIN_LOOP = asyncio.get_running_loop()
 
 # =================== MAIN ===================
 def main():
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("bomb", bomb))
@@ -954,15 +1041,14 @@ def main():
     app.add_handler(CommandHandler("removecredits", admin_removecredits))
     app.add_handler(CommandHandler("setcredits", admin_setcredits))
     app.add_handler(CommandHandler("checkbalance", admin_checkbalance))
+    app.add_handler(CommandHandler("orderid", admin_orderid))
     app.add_handler(CommandHandler("ban", admin_ban))
     app.add_handler(CommandHandler("unban", admin_unban))
     app.add_handler(CommandHandler("broadcast", admin_broadcast))
     app.add_handler(CommandHandler("stats", admin_stats))
-    app.add_handler(CommandHandler("orderid", admin_orderid))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_buttons))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_payment))
 
     print("🤖 DeepBomberBot is running... Press Ctrl+C to stop.")
     app.run_polling()
